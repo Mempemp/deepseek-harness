@@ -140,6 +140,126 @@ function writeAtomic(path: string, contents: string): void {
   renameSync(temporary, path)
 }
 
+/** Header of the patch layer this build writes when the profile has none yet. */
+const PATCH_HEADER = `# Your patch layer for this dsh profile, applied after every bundle layer:
+# a top-level YAML array of loader patch entries.
+`
+
+/** A document whose whole content is an empty list, as `initProfile` writes it. */
+const EMPTY_PATCH_LIST = /^\[\s*\]$/
+
+/**
+ * Swap the empty `[]` node of a layer for the given block item.
+ * @param current - layer text read from disk.
+ * @param entry - one block-list item ending in a newline.
+ * @returns the rewritten text, or `undefined` when the layer holds more than that node.
+ */
+function replaceEmptyList(current: string, entry: string): string | undefined {
+  const lines = current.split(/(?<=\n)/)
+  const index = lines.findIndex(line => EMPTY_PATCH_LIST.test(line.trim()))
+  if (index < 0) return undefined
+  const content = lines
+    .map((line, at) => (at === index ? '' : line.trim()))
+    .filter(line => line !== '' && !line.startsWith('#'))
+  if (content.length > 0) return undefined
+  // Keep the file's own line ending: an editor on Windows may have made it CRLF.
+  lines.splice(index, 1, current.includes('\r\n') ? entry.replace(/\n/g, '\r\n') : entry)
+  return lines.join('')
+}
+
+/**
+ * Rewrite a layer a previous build left unparseable.
+ *
+ * That build added a block item right after the empty list node `initProfile` writes, which is a
+ * YAML syntax error, and every launch of it then died before the window opened. Dropping the node
+ * is the whole repair; every other line stays as it is. Anything else that fails to parse is left
+ * for its owner.
+ * @param path - layer file whose text does not parse.
+ * @param current - the text that was read.
+ * @param note - receives one line when the layer was rewritten.
+ * @returns the repaired text, or `undefined` when this is not that damage.
+ */
+function healEmptyListNode(path: string, current: string, note: (message: string) => void): string | undefined {
+  const lines = current.split(/(?<=\n)/)
+  const index = lines.findIndex(line => EMPTY_PATCH_LIST.test(line.trim()))
+  if (index < 0) return undefined
+  const repaired = [...lines.slice(0, index), ...lines.slice(index + 1)].join('')
+  let rows: unknown
+  try {
+    rows = load(repaired)
+  }
+  catch {
+    return undefined
+  }
+  if (!Array.isArray(rows)) return undefined
+  writeAtomic(path, repaired)
+  note('[catalog] repaired a profile patch a previous build left unparseable')
+  return repaired
+}
+
+/**
+ * Add one loader patch row to the profile's user layer, leaving every other row as it is.
+ *
+ * `initProfile` initializes the layer as a document holding an empty flow list (`[]`). A block
+ * item appended after that node is a YAML syntax error, so the node itself is replaced; otherwise
+ * the next launch cannot parse the layer and the host dies before the window opens. Our own id is
+ * left untouched whoever wrote it, and a layer that is not a YAML list — or would stop parsing —
+ * is never rewritten.
+ * @param profileDir - profile directory holding the user patch layer.
+ * @param row - patch id this build owns, the name used in notes, and the block item to add.
+ * @param note - receives one line about what happened.
+ */
+function appendPatchEntry(
+  profileDir: string,
+  row: { readonly id: string; readonly label: string; readonly entry: string },
+  note: (message: string) => void,
+): void {
+  const path = join(profileDir, 'cordis.patch.yml')
+  let current: string | undefined
+  try {
+    current = readFileSync(path, 'utf8')
+  }
+  catch {
+    current = undefined
+  }
+  if (current !== undefined) {
+    let parsed: unknown
+    try {
+      parsed = load(current)
+    }
+    catch (error) {
+      const repaired = healEmptyListNode(path, current, note)
+      if (repaired === undefined) {
+        note(`[catalog] ${row.label} skipped: unreadable patch layer (${error instanceof Error ? error.message : String(error)})`)
+        return
+      }
+      current = repaired
+      parsed = load(repaired)
+    }
+    if (Array.isArray(parsed) && parsed.some(entry => record(entry) && entry.id === row.id)) return
+    // Anything but an empty document or a list is the user's structure, not ours to rewrite.
+    if (parsed !== undefined && parsed !== null && !Array.isArray(parsed)) return
+  }
+  const next = current === undefined
+    ? `${PATCH_HEADER}${row.entry}`
+    : replaceEmptyList(current, row.entry) ?? `${current.endsWith('\n') ? current : `${current}\n`}${row.entry}`
+  let rows: unknown
+  try {
+    rows = load(next)
+  }
+  catch {
+    rows = undefined
+  }
+  if (!Array.isArray(rows) || !rows.some(entry => record(entry) && entry.id === row.id)) {
+    note(`[catalog] ${row.label} skipped: the profile patch would stop parsing`)
+    return
+  }
+  writeAtomic(path, next)
+  note(current === undefined
+    ? `[catalog] ${row.label} written into a new profile patch`
+    : `[catalog] ${row.label} added to the profile patch`)
+}
+
 /** Patch id of the agent-teams row this build writes into the profile layer. */
 export const AGENT_TEAMS_PATCH_ID = 'agent-team'
 export const AGENT_TEAMS_PLUGIN = '@deepseek-ai/dsh-agent-team'
@@ -157,26 +277,6 @@ export const AGENT_TEAMS_PLUGIN = '@deepseek-ai/dsh-agent-team'
  * @param note - receives one line about what happened.
  */
 export function ensureAgentTeams(profileDir: string, note: (message: string) => void): void {
-  const path = join(profileDir, 'cordis.patch.yml')
-  let current: string | undefined
-  try {
-    current = readFileSync(path, 'utf8')
-  }
-  catch {
-    current = undefined
-  }
-  if (current !== undefined) {
-    let parsed: unknown
-    try {
-      parsed = load(current)
-    }
-    catch (error) {
-      note(`[catalog] agent teams skipped: unreadable patch layer (${error instanceof Error ? error.message : String(error)})`)
-      return
-    }
-    if (Array.isArray(parsed) && parsed.some(entry => record(entry) && entry.id === AGENT_TEAMS_PATCH_ID)) return
-    if (parsed !== undefined && parsed !== null && !Array.isArray(parsed)) return
-  }
   const entry = [
     `- id: ${AGENT_TEAMS_PATCH_ID}`,
     `  name: '${AGENT_TEAMS_PLUGIN}'`,
@@ -185,16 +285,7 @@ export function ensureAgentTeams(profileDir: string, note: (message: string) => 
     '    defaultEnabled: true',
     '',
   ].join('\n')
-  const header = [
-    '# Your patch layer for this dsh profile, applied after every bundle layer:',
-    '# a top-level YAML array of loader patch entries.',
-    '',
-  ].join('\n')
-  const base = current === undefined ? header : current.endsWith('\n') ? current : `${current}\n`
-  writeAtomic(path, `${base}${entry}`)
-  note(current === undefined
-    ? '[catalog] agent teams written into a new profile patch'
-    : '[catalog] agent teams added to the profile patch')
+  appendPatchEntry(profileDir, { id: AGENT_TEAMS_PATCH_ID, label: 'agent teams', entry }, note)
 }
 
 /** Core plugin whose Discover tab reads a market index; the bundle ships no market plugin of its own. */
@@ -213,27 +304,6 @@ export const MARKET_INDEX_URL = 'https://cdn.jsdelivr.net/npm/dsh-plugin-catalog
  * @param note - receives one line about what happened.
  */
 export function ensureMarketIndex(profileDir: string, note: (message: string) => void): void {
-  const path = join(profileDir, 'cordis.patch.yml')
-  let current: string | undefined
-  try {
-    current = readFileSync(path, 'utf8')
-  }
-  catch {
-    current = undefined
-  }
-  if (current !== undefined) {
-    let parsed: unknown
-    try {
-      parsed = load(current)
-    }
-    catch (error) {
-      note(`[catalog] market index skipped: unreadable patch layer (${error instanceof Error ? error.message : String(error)})`)
-      return
-    }
-    if (Array.isArray(parsed) && parsed.some(entry => record(entry) && entry.id === MARKET_INDEX_PATCH_ID)) return
-    // Anything but an empty document or a list is the user's structure, not ours to rewrite.
-    if (parsed !== undefined && parsed !== null && !Array.isArray(parsed)) return
-  }
   const entry = [
     `- id: ${MARKET_INDEX_PATCH_ID}`,
     `  name: '${MARKET_INDEX_PLUGIN}'`,
@@ -242,16 +312,7 @@ export function ensureMarketIndex(profileDir: string, note: (message: string) =>
     `      - ${MARKET_INDEX_URL}`,
     '',
   ].join('\n')
-  const header = [
-    '# Your patch layer for this dsh profile, applied after every bundle layer:',
-    '# a top-level YAML array of loader patch entries.',
-    '',
-  ].join('\n')
-  const base = current === undefined ? header : current.endsWith('\n') ? current : `${current}\n`
-  writeAtomic(path, `${base}${entry}`)
-  note(current === undefined
-    ? '[catalog] market index written into a new profile patch'
-    : '[catalog] market index added to the profile patch')
+  appendPatchEntry(profileDir, { id: MARKET_INDEX_PATCH_ID, label: 'market index', entry }, note)
 }
 
 /** Run the bundled package manager in the profile with the bounded output startup can hold. */
@@ -678,16 +739,20 @@ export async function seedShippedCatalog(attempt: CatalogSeedOptions): Promise<C
     const declaredRaw: unknown = record(manifest) ? manifest.retired : undefined
     const declared = Array.isArray(declaredRaw) ? declaredRaw.filter(text).filter(name => !packageNames.includes(name)) : []
     const retired = [...new Set([...retiredPackages(options.profileDir, packageNames), ...declared])]
-    if (retired.length > 0) {
+    // A row the flavor retired never existed on a profile this catalog creates: asking the package
+    // manager to remove an absent row fails the whole call (ERR_PNPM_CANNOT_REMOVE_MISSING_DEPS)
+    // and leaves a line that reads like a broken seed on every fresh install.
+    const present = retired.filter(name => existsSync(join(options.profileDir, 'node_modules', ...name.split('/'))))
+    if (present.length > 0) {
       // Best effort: the row drop below already keeps the retired plugin out of the process, and a
       // package manager that refuses to remove must not cost the user the rest of the catalog.
       try {
-        await runPackageManager(options, retired, 'remove')
-        options.note(`[catalog] uninstalled plugins the catalog no longer ships: ${retired.join(', ')}`)
+        await runPackageManager(options, present, 'remove')
+        options.note(`[catalog] uninstalled plugins the catalog no longer ships: ${present.join(', ')}`)
       }
       catch (error) {
         const reason = error instanceof Error ? error.message : String(error)
-        options.note(`[catalog] could not uninstall ${retired.join(', ')}: ${reason}`)
+        options.note(`[catalog] could not uninstall ${present.join(', ')}: ${reason}`)
       }
     }
     // Content trees are independent of the package set: a failure in one of them must not cost

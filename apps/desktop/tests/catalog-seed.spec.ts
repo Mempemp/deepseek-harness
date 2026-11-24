@@ -5,16 +5,21 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
+  AGENT_TEAMS_PATCH_ID,
   CATALOG_MARKER_NAME,
+  MARKET_INDEX_PATCH_ID,
   MCP_MANAGER_DIR,
   MCP_MANAGER_LEGACY_STORE,
   MCP_MANAGER_STORE,
   PAYLOAD_HOME_DIR,
   catalogFingerprint,
+  ensureAgentTeams,
+  ensureMarketIndex,
   readCatalogManifest,
   seedShippedCatalog,
   type CatalogSeedOptions,
 } from '../src/catalog-seed.ts'
+import { load } from 'js-yaml'
 
 /** One throwaway catalog, profile, and home per case; seeding never touches the test runner's own paths. */
 function fixture(
@@ -220,6 +225,24 @@ describe('catalog seeding', () => {
     expect(readFileSync(second.pnpmLog, 'utf8')).toContain('remove dsh-rlm-tools-bsl')
   })
 
+  it('does not ask the package manager to remove a row that is not on disk', async () => {
+    // Свежий профиль: flavor называет ушедший плагин, которого здесь никогда не было. pnpm
+    // отвечал ERR_PNPM_CANNOT_REMOVE_MISSING_DEPS, и в журнале оставалась строка, читающаяся
+    // как поломка раскатки, — при том что удалять было нечего.
+    const seeded = fixture({
+      'manifest.json': `${JSON.stringify({
+        id: 'dsh-1c',
+        version: '0.2.2',
+        retired: ['dsh-rlm-tools-bsl'],
+        items: [{ kind: 'plugin', id: 'demo-plugin', version: '1.0.0', file: 'plugins/demo-plugin-1.0.0.tgz' }],
+      }, undefined, 2)}\n`,
+      'plugins/demo-plugin-1.0.0.tgz': 'tar',
+    }, { pnpmStub: true })
+    await expect(seedShippedCatalog(seeded.options)).resolves.toEqual({ outcome: 'applied' })
+    expect(readFileSync(seeded.pnpmLog, 'utf8')).not.toContain('remove')
+    expect(seeded.written.some(message => message.includes('could not uninstall'))).toBe(false)
+  })
+
   it('keeps rows the profile already had and replaces its own', async () => {
     const files = { 'manifest.json': manifestFile([mcpItem]) }
     const seeded = fixture(files)
@@ -334,5 +357,94 @@ describe('catalog seeding', () => {
     expect(patch).toContain('defaultEnabled: true')
     await seedShippedCatalog(seeded.options)
     expect(readFileSync(patchPath, 'utf8').match(/id: agent-team/g)).toHaveLength(1)
+  })
+})
+
+/** The layer `initProfile` writes on a fresh profile: comment lines and an empty list. */
+const STOCK_PATCH_TEMPLATE = [
+  '# Your patch layer for this dsh profile, applied after every bundle layer:',
+  '# a top-level YAML array of loader patch entries (id-targeted config',
+  '# overrides, disables, and insert lists; `!!js` expressions allowed).',
+  '[]',
+  '',
+].join('\n')
+
+describe('profile patch rows', () => {
+  it('replaces the empty list a fresh profile carries instead of appending after it', () => {
+    // Первый запуск: профиль только что создан, слой — документ с `[]`. Дописанный следом блок
+    // `- id: ...` делает файл невалидным, и следующий старт падает уже на разборе слоя.
+    const root = mkdtempSync(join(tmpdir(), 'dsh-patch-'))
+    writeFileSync(join(root, 'cordis.patch.yml'), STOCK_PATCH_TEMPLATE)
+    const notes: string[] = []
+    ensureMarketIndex(root, message => notes.push(message))
+    ensureAgentTeams(root, message => notes.push(message))
+
+    const patch = readFileSync(join(root, 'cordis.patch.yml'), 'utf8')
+    const rows = load(patch) as { id: string; config?: Record<string, unknown> }[]
+    expect(rows.map(row => row.id)).toEqual([MARKET_INDEX_PATCH_ID, AGENT_TEAMS_PATCH_ID])
+    expect(rows[0]?.config?.indexes).toEqual(['https://cdn.jsdelivr.net/npm/dsh-plugin-catalog/index.json'])
+    expect(rows[1]?.config).toEqual({ maxTasks: 256, defaultEnabled: true })
+    // Комментарии шаблона остаются на месте: файл читает человек.
+    expect(patch).toContain('# overrides, disables, and insert lists; `!!js` expressions allowed).')
+    expect(patch).not.toContain('[]')
+    expect(notes).toEqual(['[catalog] market index added to the profile patch', '[catalog] agent teams added to the profile patch'])
+  })
+
+  it('adds its rows next to the ones the profile already holds', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-patch-'))
+    writeFileSync(join(root, 'cordis.patch.yml'), ['# мои правки', '- id: my-row', '  config:', '    keep: true', ''].join('\n'))
+    ensureMarketIndex(root, () => {})
+    ensureAgentTeams(root, () => {})
+
+    const rows = load(readFileSync(join(root, 'cordis.patch.yml'), 'utf8')) as { id: string; config?: Record<string, unknown> }[]
+    expect(rows.map(row => row.id)).toEqual(['my-row', MARKET_INDEX_PATCH_ID, AGENT_TEAMS_PATCH_ID])
+    expect(rows[0]?.config).toEqual({ keep: true })
+  })
+
+  it('never rewrites a row with its id, whoever wrote it', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-patch-'))
+    const theirs = ['- id: plugin-market', '  name: some-other-plugin', '  config:', '    indexes:', '      - https://mine.example/index.json', ''].join('\n')
+    writeFileSync(join(root, 'cordis.patch.yml'), theirs)
+    ensureMarketIndex(root, () => {})
+    expect(readFileSync(join(root, 'cordis.patch.yml'), 'utf8')).toBe(theirs)
+  })
+
+  it('heals the layer a previous build left unparseable', () => {
+    // Ровно то, что оставляет сборка, дописавшая блок-элемент после `[]`: следующий старт падал
+    // на разборе слоя. Уже установленное приложение приходит с этим файлом, поэтому правка
+    // обязана не только не повторять ошибку, но и разобрать чужой испорченный файл.
+    const root = mkdtempSync(join(tmpdir(), 'dsh-patch-'))
+    const broken = [
+      '# Your patch layer for this dsh profile, applied after every bundle layer:',
+      '# a top-level YAML array of loader patch entries (id-targeted config',
+      '# overrides, disables, and insert lists; `!!js` expressions allowed).',
+      '[]',
+      '- id: plugin-market',
+      "  name: '@deepseek-ai/dsh-plugin-market'",
+      '  config:',
+      '    indexes:',
+      '      - https://cdn.jsdelivr.net/npm/dsh-plugin-catalog/index.json',
+      '',
+    ].join('\n')
+    writeFileSync(join(root, 'cordis.patch.yml'), broken)
+    const notes: string[] = []
+    ensureMarketIndex(root, message => notes.push(message))
+    ensureAgentTeams(root, message => notes.push(message))
+
+    const patch = readFileSync(join(root, 'cordis.patch.yml'), 'utf8')
+    const rows = load(patch) as { id: string }[]
+    expect(rows.map(row => row.id)).toEqual([MARKET_INDEX_PATCH_ID, AGENT_TEAMS_PATCH_ID])
+    expect(patch).not.toContain('[]')
+    expect(notes).toContain('[catalog] repaired a profile patch a previous build left unparseable')
+  })
+
+  it('leaves a layer it cannot parse untouched and says why', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-patch-'))
+    const broken = ['- id: my-row', '  config: [unclosed', ''].join('\n')
+    writeFileSync(join(root, 'cordis.patch.yml'), broken)
+    const notes: string[] = []
+    ensureMarketIndex(root, message => notes.push(message))
+    expect(readFileSync(join(root, 'cordis.patch.yml'), 'utf8')).toBe(broken)
+    expect(notes[0]).toContain('unreadable patch layer')
   })
 })
