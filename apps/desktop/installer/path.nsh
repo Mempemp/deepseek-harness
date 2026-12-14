@@ -1,5 +1,8 @@
 Var InstallerPath
 Var InstallerError
+; 1 — поверх уже установленной копии: путь не спрашиваем, папку не уводим
+; в каталог с суффиксом версии.
+Var InstallerUpdating
 ; Reject reparse points along the selected path before any write or cleanup.
 !macro InstallerValidatePathFunction PREFIX
 Function ${PREFIX}InstallerValidatePath
