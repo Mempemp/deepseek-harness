@@ -99,13 +99,19 @@ Function InstallerCreate
     ${NSD_OnNotify} $InstallerChoose InstallerPaintButton
     ; Русская подпись шире английской: измеряем и расширяем контрол, иначе painter обрезает края.
     StrCpy $R1 "$(INSTALLER_CHOOSE_PATH)"
-    !insertmacro InstallerMeasureText $InstallerChoose $InstallerSmallFont $R1 $R2
-    !insertmacro InstallerLabelPadding 20 $R3
-    IntOp $R2 $R2 + $R3
-    IntOp $R2 $R2 + $R3
-    System::Call 'kernel32::MulDiv(i 136, i $InstallerDpi, i 96) i.R4'
-    ${If} $R2 > $R4
-        !insertmacro InstallerFitControl $InstallerChoose $R2 300 438 28
+    !insertmacro InstallerMeasureText $InstallerChoose $InstallerSmallFont $R1 r4
+    !insertmacro InstallerLabelPadding 20 r6
+    IntOp $4 $4 + $6
+    IntOp $4 $4 + $6
+    System::Call 'kernel32::MulDiv(i 136, i $InstallerDpi, i 96) i.r7'
+    ${If} $4 > $7
+        System::Call 'kernel32::MulDiv(i 300, i $InstallerDpi, i 96) i.r0'
+        IntOp $0 $0 * 2
+        IntOp $0 $0 - $4
+        IntOp $0 $0 / 2
+        System::Call 'kernel32::MulDiv(i 438, i $InstallerDpi, i 96) i.r1'
+        System::Call 'kernel32::MulDiv(i 28, i $InstallerDpi, i 96) i.r3'
+        System::Call 'user32::MoveWindow(p $InstallerChoose, i r0, i r1, i r4, i r3, i 1)'
     ${EndIf}
     ${NSD_CreateBitmap} 0 0 0 0 ""
     Pop $InstallerEditFrame
@@ -155,13 +161,19 @@ Function InstallerCreate
     ${NSD_OnNotify} $InstallerButton InstallerPaintButton
     ; Главная кнопка тоже рисуется по центру и обрезает «Установить сейчас» при ширине 120.
     StrCpy $R1 "$(INSTALLER_INSTALL)"
-    !insertmacro InstallerMeasureText $InstallerButton $InstallerFont $R1 $R2
-    !insertmacro InstallerLabelPadding 24 $R3
-    IntOp $R2 $R2 + $R3
-    IntOp $R2 $R2 + $R3
-    System::Call 'kernel32::MulDiv(i ${INSTALLER_BUTTON_WIDTH}, i $InstallerDpi, i 96) i.R4'
-    ${If} $R2 > $R4
-        !insertmacro InstallerFitControl $InstallerButton $R2 300 ${INSTALLER_BUTTON_Y} ${INSTALLER_BUTTON_HEIGHT}
+    !insertmacro InstallerMeasureText $InstallerButton $InstallerFont $R1 r4
+    !insertmacro InstallerLabelPadding 24 r6
+    IntOp $4 $4 + $6
+    IntOp $4 $4 + $6
+    System::Call 'kernel32::MulDiv(i ${INSTALLER_BUTTON_WIDTH}, i $InstallerDpi, i 96) i.r7'
+    ${If} $4 > $7
+        System::Call 'kernel32::MulDiv(i 300, i $InstallerDpi, i 96) i.r0'
+        IntOp $0 $0 * 2
+        IntOp $0 $0 - $4
+        IntOp $0 $0 / 2
+        System::Call 'kernel32::MulDiv(i ${INSTALLER_BUTTON_Y}, i $InstallerDpi, i 96) i.r1'
+        System::Call 'kernel32::MulDiv(i ${INSTALLER_BUTTON_HEIGHT}, i $InstallerDpi, i 96) i.r3'
+        System::Call 'user32::MoveWindow(p $InstallerButton, i r0, i r1, i r4, i r3, i 1)'
     ${EndIf}
     Call InstallerRender
     System::Call 'user32::SetPropW(p $HWNDPARENT, w "HarnessInstaller.Ready", p 1)'
