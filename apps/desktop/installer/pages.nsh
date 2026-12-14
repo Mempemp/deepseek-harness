@@ -21,6 +21,7 @@ Var InstallerMinimizeButton
 Var InstallerCloseButton
 !include "${__FILEDIR__}\path.nsh"
 !include "${__FILEDIR__}\drawing.nsh"
+!include "${__FILEDIR__}\text-fit.nsh"
 
 ; All layout values are 96-DPI logical pixels.
 !macro InstallerPlace HWND X Y W H
@@ -96,6 +97,16 @@ Function InstallerCreate
     !insertmacro InstallerPlace $InstallerChoose 232 438 136 28
     ${NSD_OnClick} $InstallerChoose InstallerExpandPath
     ${NSD_OnNotify} $InstallerChoose InstallerPaintButton
+    ; Русская подпись шире английской: измеряем и расширяем контрол, иначе painter обрезает края.
+    StrCpy $R1 "$(INSTALLER_CHOOSE_PATH)"
+    !insertmacro InstallerMeasureText $InstallerChoose $InstallerSmallFont $R1 $R2
+    !insertmacro InstallerLabelPadding 20 $R3
+    IntOp $R2 $R2 + $R3
+    IntOp $R2 $R2 + $R3
+    System::Call 'kernel32::MulDiv(i 136, i $InstallerDpi, i 96) i.R4'
+    ${If} $R2 > $R4
+        !insertmacro InstallerFitControl $InstallerChoose $R2 300 438 28
+    ${EndIf}
     ${NSD_CreateBitmap} 0 0 0 0 ""
     Pop $InstallerEditFrame
     !insertmacro InstallerPlace $InstallerEditFrame 64 434 384 34
@@ -142,6 +153,16 @@ Function InstallerCreate
     SendMessage $InstallerButton ${WM_SETFONT} $InstallerFont 1
     ${NSD_OnClick} $InstallerButton InstallerStart
     ${NSD_OnNotify} $InstallerButton InstallerPaintButton
+    ; Главная кнопка тоже рисуется по центру и обрезает «Установить сейчас» при ширине 120.
+    StrCpy $R1 "$(INSTALLER_INSTALL)"
+    !insertmacro InstallerMeasureText $InstallerButton $InstallerFont $R1 $R2
+    !insertmacro InstallerLabelPadding 24 $R3
+    IntOp $R2 $R2 + $R3
+    IntOp $R2 $R2 + $R3
+    System::Call 'kernel32::MulDiv(i ${INSTALLER_BUTTON_WIDTH}, i $InstallerDpi, i 96) i.R4'
+    ${If} $R2 > $R4
+        !insertmacro InstallerFitControl $InstallerButton $R2 300 ${INSTALLER_BUTTON_Y} ${INSTALLER_BUTTON_HEIGHT}
+    ${EndIf}
     Call InstallerRender
     System::Call 'user32::SetPropW(p $HWNDPARENT, w "HarnessInstaller.Ready", p 1)'
     ShowWindow $InstallerDialog 5
