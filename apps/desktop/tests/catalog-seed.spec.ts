@@ -20,6 +20,9 @@ import {
 import { LEGACY_MCP_STORES, MCP_MIGRATION_MARKER, NATIVE_SERVER_ROW } from '../src/mcp-native.ts'
 import { load } from 'js-yaml'
 
+/** Pre-0.2.5 store file name (home root), the second legacy location. */
+const LEGACY_SINGLE_STORE = LEGACY_MCP_STORES[1] ?? 'dsh-mcp.json'
+
 /** One throwaway catalog, profile, and home per case; seeding never touches the test runner's own paths. */
 function fixture(
   files: Readonly<Record<string, string>>,
@@ -43,7 +46,7 @@ function fixture(
   mkdirSync(profileDir, { recursive: true })
   writeFileSync(join(profileDir, 'package.json'), `${JSON.stringify({ name: 'dsh-profile-desktop', dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } } }, undefined, 2)}\n`)
   if (options.legacyMcpStore === true) {
-    writeFileSync(join(homeDir, LEGACY_MCP_STORES[1]), `${JSON.stringify({ version: 1, servers: [{ name: 'v8std', url: 'https://old.example/mcp' }] }, undefined, 2)}\n`)
+    writeFileSync(join(homeDir, LEGACY_SINGLE_STORE), `${JSON.stringify({ version: 1, servers: [{ name: 'v8std', url: 'https://old.example/mcp' }] }, undefined, 2)}\n`)
   }
   const written: string[] = []
   const pnpmLog = join(profileDir, 'pnpm.log')
@@ -325,8 +328,8 @@ describe('catalog seeding', () => {
     const servers = nativeServers(seeded.options.profileDir)
     expect(servers.map(server => server.serverName).sort()).toEqual(['v8std'])
     expect(servers[0]?.url).toBe('https://old.example/mcp')
-    expect(existsSync(join(seeded.options.homeDir, LEGACY_MCP_STORES[1]))).toBe(false)
-    expect(existsSync(join(seeded.options.homeDir, LEGACY_MCP_STORES[1] + '.migrated'))).toBe(true)
+    expect(existsSync(join(seeded.options.homeDir, LEGACY_SINGLE_STORE))).toBe(false)
+    expect(existsSync(join(seeded.options.homeDir, LEGACY_SINGLE_STORE + '.migrated'))).toBe(true)
   })
 
   it('keeps a disabled legacy server switched off on its native row', async () => {
