@@ -8,9 +8,6 @@ import {
   AGENT_TEAMS_PATCH_ID,
   CATALOG_MARKER_NAME,
   MARKET_INDEX_PATCH_ID,
-  MCP_MANAGER_DIR,
-  MCP_MANAGER_LEGACY_STORE,
-  MCP_MANAGER_STORE,
   PAYLOAD_HOME_DIR,
   catalogFingerprint,
   catalogPending,
@@ -20,6 +17,7 @@ import {
   seedShippedCatalog,
   type CatalogSeedOptions,
 } from '../src/catalog-seed.ts'
+import { LEGACY_MCP_STORES, MCP_MIGRATION_MARKER, NATIVE_SERVER_ROW } from '../src/mcp-native.ts'
 import { load } from 'js-yaml'
 
 /** One throwaway catalog, profile, and home per case; seeding never touches the test runner's own paths. */
@@ -45,7 +43,7 @@ function fixture(
   mkdirSync(profileDir, { recursive: true })
   writeFileSync(join(profileDir, 'package.json'), `${JSON.stringify({ name: 'dsh-profile-desktop', dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } } }, undefined, 2)}\n`)
   if (options.legacyMcpStore === true) {
-    writeFileSync(join(homeDir, MCP_MANAGER_LEGACY_STORE), `${JSON.stringify({ version: 1, servers: [{ name: 'v8std', url: 'https://old.example/mcp' }] }, undefined, 2)}\n`)
+    writeFileSync(join(homeDir, LEGACY_MCP_STORES[1]), `${JSON.stringify({ version: 1, servers: [{ name: 'v8std', url: 'https://old.example/mcp' }] }, undefined, 2)}\n`)
   }
   const written: string[] = []
   const pnpmLog = join(profileDir, 'pnpm.log')
@@ -99,6 +97,29 @@ function manifestFile(items: readonly unknown[]): string {
   return `${JSON.stringify({ id: 'dsh-1c', version: '0.1.0', items }, undefined, 2)}\n`
 }
 
+/** Rows the profile patch inserts, flattened out of its `insert` blocks. */
+function patchRows(profileDir: string): Record<string, unknown>[] {
+  const path = join(profileDir, 'cordis.patch.yml')
+  if (!existsSync(path)) return []
+  const parsed: unknown = load(readFileSync(path, 'utf8'))
+  if (!Array.isArray(parsed)) return []
+  const rows: Record<string, unknown>[] = []
+  for (const item of parsed) {
+    if (typeof item !== 'object' || item === null) continue
+    const insert = (item as { insert?: unknown }).insert
+    if (!Array.isArray(insert)) continue
+    for (const row of insert) if (typeof row === 'object' && row !== null) rows.push(row as Record<string, unknown>)
+  }
+  return rows
+}
+
+/** Configs of the native manager server rows in the profile patch. */
+function nativeServers(profileDir: string): Record<string, unknown>[] {
+  return patchRows(profileDir)
+    .filter(row => row.name === NATIVE_SERVER_ROW)
+    .flatMap(row => (typeof row.config === 'object' && row.config !== null ? [row.config as Record<string, unknown>] : []))
+}
+
 describe('catalog seeding', () => {
   it('reports no catalog when the build ships none', async () => {
     const empty = fixture({})
@@ -128,9 +149,9 @@ describe('catalog seeding', () => {
     await expect(seedShippedCatalog(first.options)).resolves.toEqual({ outcome: 'applied' })
     const home = first.options.homeDir
     expect(readFileSync(join(home, PAYLOAD_HOME_DIR, 'content', 'rules', '1c.md'), 'utf8')).toBe('# правила\n')
-    const store = JSON.parse(readFileSync(join(home, MCP_MANAGER_DIR, MCP_MANAGER_STORE), 'utf8')) as { servers: { name: string; url?: string; enabled?: boolean }[] }
-    expect(store.servers).toHaveLength(1)
-    expect(store.servers[0]).toMatchObject({ name: 'v8std', url: 'https://ai.v8std.ru/mcp', enabled: true })
+    const servers = nativeServers(first.options.profileDir)
+    expect(servers).toHaveLength(1)
+    expect(servers[0]).toMatchObject({ serverName: 'v8std', transport: 'streamable-http', url: 'https://ai.v8std.ru/mcp' })
     const marker = JSON.parse(readFileSync(join(first.options.profileDir, CATALOG_MARKER_NAME), 'utf8')) as { fingerprint: string }
     expect(marker.fingerprint).toBe(catalogFingerprint(first.catalogDir))
 
@@ -138,6 +159,7 @@ describe('catalog seeding', () => {
     await expect(seedShippedCatalog(first.options)).resolves.toEqual({ outcome: 'skipped' })
     writeFileSync(join(first.catalogDir, 'manifest.json'), manifestFile([payloadItem, mcpItem, { kind: 'mcp', id: 'second', serverName: 'second', url: 'https://second.example/mcp' }]))
     await expect(seedShippedCatalog(first.options)).resolves.toEqual({ outcome: 'applied' })
+    expect(nativeServers(first.options.profileDir).map(server => server.serverName).sort()).toEqual(['second', 'v8std'])
   })
 
   it('unpacks a tool tree into the Harness home under its id', async () => {
@@ -183,8 +205,7 @@ describe('catalog seeding', () => {
     expect(result.outcome).toBe('partial')
     expect(result.detail).toContain('tool git')
     expect(existsSync(join(seeded.options.homeDir, PAYLOAD_HOME_DIR, 'content', 'rules', '1c.md'))).toBe(true)
-    const store = JSON.parse(readFileSync(join(seeded.options.homeDir, MCP_MANAGER_DIR, MCP_MANAGER_STORE), 'utf8')) as { servers: { name: string }[] }
-    expect(store.servers.some(server => server.name === 'v8std')).toBe(true)
+    expect(nativeServers(seeded.options.profileDir).some(server => server.serverName === 'v8std')).toBe(true)
     expect(existsSync(join(seeded.options.profileDir, CATALOG_MARKER_NAME))).toBe(false)
     expect(seeded.written.some(message => message.includes('tool git failed'))).toBe(true)
   })
@@ -277,25 +298,48 @@ describe('catalog seeding', () => {
     expect(seeded.written.some(message => message.includes('could not uninstall'))).toBe(false)
   })
 
-  it('keeps rows the profile already had and replaces its own', async () => {
+  it('migrates the legacy MCP store into native rows and keeps an existing row as it is', async () => {
     const files = { 'manifest.json': manifestFile([mcpItem]) }
     const seeded = fixture(files)
-    mkdirSync(join(seeded.options.homeDir, MCP_MANAGER_DIR), { recursive: true })
-    writeFileSync(join(seeded.options.homeDir, MCP_MANAGER_DIR, MCP_MANAGER_STORE),
-      `${JSON.stringify({ version: 1, servers: [{ name: 'mine', url: 'https://mine.example/mcp' }, { name: 'v8std', url: 'https://stale.example/mcp' }] }, undefined, 2)}\n`)
+    const storeDir = join(seeded.options.homeDir, '@wingsky-1/dsh-mcp-manager')
+    mkdirSync(storeDir, { recursive: true })
+    writeFileSync(join(storeDir, 'mcp.json'),
+      `${JSON.stringify({ version: 1, servers: [{ name: 'mine', transport: 'streamable-http', url: 'https://mine.example/mcp' }, { name: 'v8std', url: 'https://stale.example/mcp' }] }, undefined, 2)}\n`)
     await expect(seedShippedCatalog(seeded.options)).resolves.toEqual({ outcome: 'applied' })
-    const store = JSON.parse(readFileSync(join(seeded.options.homeDir, MCP_MANAGER_DIR, MCP_MANAGER_STORE), 'utf8')) as { servers: { name: string; url?: string }[] }
-    expect(store.servers.map(server => server.name).sort()).toEqual(['mine', 'v8std'])
-    expect(store.servers.find(server => server.name === 'v8std')?.url).toBe('https://ai.v8std.ru/mcp')
+    const servers = nativeServers(seeded.options.profileDir)
+    expect(servers.map(server => server.serverName).sort()).toEqual(['mine', 'v8std'])
+    // The catalog does not overwrite a row that already exists: the user may have edited it.
+    expect(servers.find(server => server.serverName === 'v8std')?.url).toBe('https://stale.example/mcp')
+    expect(existsSync(join(storeDir, 'mcp.json'))).toBe(false)
+    expect(existsSync(join(storeDir, 'mcp.json.migrated'))).toBe(true)
+    expect(existsSync(join(seeded.options.profileDir, MCP_MIGRATION_MARKER))).toBe(true)
+
+    // A second launch adds nothing.
+    await expect(seedShippedCatalog(seeded.options)).resolves.toEqual({ outcome: 'skipped' })
+    expect(nativeServers(seeded.options.profileDir)).toHaveLength(2)
   })
 
-  it('writes the predecessor store when only it exists, and never loses its rows', async () => {
+  it('migrates the predecessor store when only it exists, and never loses its rows', async () => {
     const seeded = fixture({ 'manifest.json': manifestFile([mcpItem]) }, { legacyMcpStore: true })
     await expect(seedShippedCatalog(seeded.options)).resolves.toEqual({ outcome: 'applied' })
-    const store = JSON.parse(readFileSync(join(seeded.options.homeDir, MCP_MANAGER_LEGACY_STORE), 'utf8')) as { servers: { name: string; url?: string }[] }
-    expect(store.servers.map(server => server.name).sort()).toEqual(['v8std'])
-    expect(store.servers[0]?.url).toBe('https://ai.v8std.ru/mcp')
-    expect(existsSync(join(seeded.options.homeDir, MCP_MANAGER_DIR, MCP_MANAGER_STORE))).toBe(false)
+    const servers = nativeServers(seeded.options.profileDir)
+    expect(servers.map(server => server.serverName).sort()).toEqual(['v8std'])
+    expect(servers[0]?.url).toBe('https://old.example/mcp')
+    expect(existsSync(join(seeded.options.homeDir, LEGACY_MCP_STORES[1]))).toBe(false)
+    expect(existsSync(join(seeded.options.homeDir, LEGACY_MCP_STORES[1] + '.migrated'))).toBe(true)
+  })
+
+  it('keeps a disabled legacy server switched off on its native row', async () => {
+    const seeded = fixture({ 'manifest.json': manifestFile([]) })
+    const storeDir = join(seeded.options.homeDir, '@wingsky-1/dsh-mcp-manager')
+    mkdirSync(storeDir, { recursive: true })
+    writeFileSync(join(storeDir, 'mcp.json'),
+      `${JSON.stringify({ version: 1, servers: [{ name: 'off', url: 'https://off.example/mcp', enabled: false }] }, undefined, 2)}\n`)
+    await expect(seedShippedCatalog(seeded.options)).resolves.toEqual({ outcome: 'applied' })
+    const rows = patchRows(seeded.options.profileDir).filter(row => row.name === NATIVE_SERVER_ROW)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.disabled).toBe(true)
+    expect((rows[0]?.config as Record<string, unknown>).serverName).toBe('off')
   })
 
   it('stages the catalog inside the profile and drops the revision before it', async () => {

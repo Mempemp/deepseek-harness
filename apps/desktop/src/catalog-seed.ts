@@ -3,7 +3,7 @@
  *
  * The catalog is packed beside the application and installed into the Desktop profile once per
  * catalog revision: plugins through the bundled package manager, content trees into the Harness
- * home, and MCP rows into the store their manager reads. A `kind: tool` tree is a runtime the
+ * home, and MCP rows into the profile patch as native manager server rows. A `kind: tool` tree is a runtime the
  * components expect to find by name in the Harness home (git for the 1C editor), so it is
  * unpacked there rather than installed as a package. Nothing here runs when the catalog is
  * absent (a stock build) or when the profile already carries the same revision.
@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto'
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, delimiter, join } from 'node:path'
 import { load } from 'js-yaml'
+import { appendNativeServerRow, migrateLegacyMcpStore } from './mcp-native.ts'
 
 /** Directory beside the packaged application resources holding the packed catalog. */
 export const CATALOG_RESOURCES_DIR = 'installer-catalog'
@@ -30,18 +31,6 @@ export const CATALOG_STAGE_DIR = '.1c-catalog'
 
 /** Home-relative directory receiving a `kind: payload` content tree. */
 export const PAYLOAD_HOME_DIR = '1c-rules'
-
-/** Store a `kind: mcp` row is written to, and the file name it is read from. */
-export const MCP_MANAGER_DIR = '@wingsky-1/dsh-mcp-manager'
-export const MCP_MANAGER_STORE = 'mcp.json'
-
-/** Predecessor store file the manager migrates from; used when only it exists. */
-export const MCP_MANAGER_LEGACY_STORE = 'dsh-mcp.json'
-
-/** Manager version that moved its store from the home root into its own directory. */
-const MCP_MANAGER_SPLIT_MAJOR = 0
-const MCP_MANAGER_SPLIT_MINOR = 2
-const MCP_MANAGER_SPLIT_PATCH = 5
 
 /** One catalog entry as the packer writes it. */
 interface CatalogItem {
@@ -601,25 +590,6 @@ async function installContentTree(
   throw lastError instanceof Error ? lastError : new Error(String(lastError))
 }
 
-function managerStorePath(homeDir: string, profileDir: string): string {
-  if (existsSync(join(homeDir, MCP_MANAGER_DIR))) return join(homeDir, MCP_MANAGER_DIR, MCP_MANAGER_STORE)
-  const managerManifest = join(profileDir, 'node_modules', ...MCP_MANAGER_DIR.split('/'), 'package.json')
-  if (existsSync(managerManifest)) {
-    const installed: unknown = JSON.parse(readFileSync(managerManifest, 'utf8'))
-    const version = record(installed) ? text(installed.version) : undefined
-    const parts = version?.split('.').map(part => Number.parseInt(part, 10)) ?? []
-    const [major, minor, patch] = parts
-    const split = major !== undefined && minor !== undefined && patch !== undefined
-      && (major > MCP_MANAGER_SPLIT_MAJOR
-        || (major === MCP_MANAGER_SPLIT_MAJOR && (minor > MCP_MANAGER_SPLIT_MINOR
-          || (minor === MCP_MANAGER_SPLIT_MINOR && patch >= MCP_MANAGER_SPLIT_PATCH))))
-    if (split) return join(homeDir, MCP_MANAGER_DIR, MCP_MANAGER_STORE)
-  }
-  const legacy = join(homeDir, MCP_MANAGER_LEGACY_STORE)
-  if (existsSync(legacy)) return legacy
-  return join(homeDir, MCP_MANAGER_DIR, MCP_MANAGER_STORE)
-}
-
 /** Найти uv, который привёз каталог: архив распаковывается как есть. */
 function resolveUvBinary(homeDir: string): string | undefined {
   const root = join(homeDir, 'uv')
@@ -678,24 +648,17 @@ function installPythonTool(options: CatalogSeedOptions, item: CatalogItem): void
   options.note(`[catalog] installed python ${id}`)
 }
 
-/** Mount one `kind: mcp` row in the store its manager reads, leaving other rows untouched. */
+/**
+ * Mount one `kind: mcp` item as a native manager server row in the profile patch.
+ * The row is the same shape the Connectors tab writes; an existing row with that
+ * server name (the user may have edited it) is left untouched.
+ */
 function installMcpRow(options: CatalogSeedOptions, item: CatalogItem): void {
   const serverName = text(item.serverName) ?? text(item.id)
   if (serverName === undefined) throw new Error('catalog mcp row is missing a server name')
-  const path = managerStorePath(options.homeDir, options.profileDir)
-  const existing: unknown = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : { version: 1, servers: [] }
-  if (!record(existing) || !Array.isArray(existing.servers)) throw new Error(`mcp store is not a server list: ${path}`)
-  const servers = existing.servers.filter(entry => !(record(entry) && text(entry.name) === serverName))
-  servers.push({
-    name: serverName,
-    transport: text(item.transport) ?? 'streamable-http',
-    url: text(item.url),
-    enabled: true,
-    description: 'DSH для 1С',
-  })
-  mkdirSync(join(path, '..'), { recursive: true })
-  writeAtomic(path, `${JSON.stringify({ ...existing, version: 1, servers }, undefined, 2)}\n`)
-  options.note(`[catalog] mcp server mounted: ${serverName}`)
+  const transport = text(item.transport) ?? 'streamable-http'
+  const url = text(item.url)
+  appendNativeServerRow(options.profileDir, serverName, { transport, ...(url === undefined ? {} : { url }) }, options.note)
 }
 
 /** Harness-home log recording what seeding did: a packaged window has no console to read. */
@@ -736,6 +699,9 @@ export async function seedShippedCatalog(attempt: CatalogSeedOptions): Promise<C
     // and leave the Discover tab empty.
     ensureMarketIndex(options.profileDir, options.note)
     ensureAgentTeams(options.profileDir, options.note)
+    // Servers of the retired @wingsky-1/dsh-mcp-manager store become native rows once per
+    // profile; the check reads a marker, so later launches do no I/O beyond one stat.
+    migrateLegacyMcpStore({ homeDir: options.homeDir, profileDir: options.profileDir, note: options.note })
     const fingerprint = catalogFingerprint(options.catalogDir)
     if (markedFingerprint(options.profileDir) === fingerprint) return { outcome: 'skipped' }
     const items = catalogItems(manifest)
