@@ -46,7 +46,7 @@ function fixture(
   mkdirSync(profileDir, { recursive: true })
   writeFileSync(join(profileDir, 'package.json'), `${JSON.stringify({ name: 'dsh-profile-desktop', dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } } }, undefined, 2)}\n`)
   if (options.legacyMcpStore === true) {
-    writeFileSync(join(homeDir, LEGACY_SINGLE_STORE), `${JSON.stringify({ version: 1, servers: [{ name: 'v8std', url: 'https://old.example/mcp' }] }, undefined, 2)}\n`)
+    writeFileSync(join(homeDir, LEGACY_SINGLE_STORE), `${JSON.stringify({ version: 1, servers: [{ name: 'v8std', url: 'https://old.example/mcp' }, { name: 'legacy-user', url: 'https://old.example/user' }] }, undefined, 2)}\n`)
   }
   const written: string[] = []
   const pnpmLog = join(profileDir, 'pnpm.log')
@@ -301,20 +301,30 @@ describe('catalog seeding', () => {
     expect(seeded.written.some(message => message.includes('could not uninstall'))).toBe(false)
   })
 
-  it('migrates the legacy MCP store into native rows and keeps an existing row as it is', async () => {
+  it('migrates only the user servers from the legacy store and skips bundle-owned ones', async () => {
     const files = { 'manifest.json': manifestFile([mcpItem]) }
     const seeded = fixture(files)
     const storeDir = join(seeded.options.homeDir, '@wingsky-1/dsh-mcp-manager')
     mkdirSync(storeDir, { recursive: true })
+    writeFileSync(join(storeDir, 'mcp.json.migrated'), 'старая копия\n')
     writeFileSync(join(storeDir, 'mcp.json'),
-      `${JSON.stringify({ version: 1, servers: [{ name: 'mine', transport: 'streamable-http', url: 'https://mine.example/mcp' }, { name: 'v8std', url: 'https://stale.example/mcp' }] }, undefined, 2)}\n`)
+      `${JSON.stringify({ version: 1, servers: [
+        { name: 'mine', transport: 'streamable-http', url: 'https://mine.example/mcp' },
+        { name: 'v8std', url: 'https://stale.example/mcp' },
+        { name: 'engram', transport: 'stdio', command: 'C:/stale/DSH Desktop.exe', args: ['C:/stale/shim.js'] },
+        { name: 'rlm', url: 'http://127.0.0.1:9330/mcp' },
+        { name: '1c-platform-context', url: 'http://127.0.0.1:8007/mcp' },
+        { name: '1c-bsl-checks', url: 'http://127.0.0.1:50000/mcp' },
+      ] }, undefined, 2)}\n`)
     await expect(seedShippedCatalog(seeded.options)).resolves.toEqual({ outcome: 'applied' })
     const servers = nativeServers(seeded.options.profileDir)
+    // Only the user's own server and the catalog's fresh v8std row remain; the old copies of engram,
+    // rlm, platform context and BSL checks are not imported — the plugins create them themselves.
     expect(servers.map(server => server.serverName).sort()).toEqual(['mine', 'v8std'])
-    // The catalog does not overwrite a row that already exists: the user may have edited it.
-    expect(servers.find(server => server.serverName === 'v8std')?.url).toBe('https://stale.example/mcp')
+    expect(servers.find(server => server.serverName === 'v8std')?.url).toBe('https://ai.v8std.ru/mcp')
+    expect(servers.find(server => server.serverName === 'mine')?.url).toBe('https://mine.example/mcp')
     expect(existsSync(join(storeDir, 'mcp.json'))).toBe(false)
-    expect(existsSync(join(storeDir, 'mcp.json.migrated'))).toBe(true)
+    expect(readFileSync(join(storeDir, 'mcp.json.migrated'), 'utf8')).toContain('"engram"')
     expect(existsSync(join(seeded.options.profileDir, MCP_MIGRATION_MARKER))).toBe(true)
 
     // A second launch adds nothing.
@@ -322,12 +332,13 @@ describe('catalog seeding', () => {
     expect(nativeServers(seeded.options.profileDir)).toHaveLength(2)
   })
 
-  it('migrates the predecessor store when only it exists, and never loses its rows', async () => {
+  it('migrates the predecessor store when only it exists, skipping bundle-owned entries', async () => {
     const seeded = fixture({ 'manifest.json': manifestFile([mcpItem]) }, { legacyMcpStore: true })
     await expect(seedShippedCatalog(seeded.options)).resolves.toEqual({ outcome: 'applied' })
     const servers = nativeServers(seeded.options.profileDir)
-    expect(servers.map(server => server.serverName).sort()).toEqual(['v8std'])
-    expect(servers[0]?.url).toBe('https://old.example/mcp')
+    expect(servers.map(server => server.serverName).sort()).toEqual(['legacy-user', 'v8std'])
+    expect(servers.find(server => server.serverName === 'legacy-user')?.url).toBe('https://old.example/user')
+    expect(servers.find(server => server.serverName === 'v8std')?.url).toBe('https://ai.v8std.ru/mcp')
     expect(existsSync(join(seeded.options.homeDir, LEGACY_SINGLE_STORE))).toBe(false)
     expect(existsSync(join(seeded.options.homeDir, LEGACY_SINGLE_STORE + '.migrated'))).toBe(true)
   })

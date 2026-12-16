@@ -15,7 +15,7 @@
  * `serverName` is never rewritten: the user may have edited it in the app.
  */
 
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { mkdirSync } from 'node:fs'
 
@@ -30,6 +30,22 @@ export const MCP_MIGRATION_MARKER = '.1c-mcp-native-migrated'
 
 /** Legacy store locations, relative to the Harness home: current, then pre-0.2.5. */
 export const LEGACY_MCP_STORES = ['@wingsky-1/dsh-mcp-manager/mcp.json', 'dsh-mcp.json']
+
+/**
+ * Servers the bundle supplies itself. They are registered as profile rows by the catalog seed
+ * (v8std) or by the plugins that start them (engram, rlm, platform context, BSL checks,
+ * Naparnik), so an old store entry under one of these names is a stale copy, not a user server:
+ * migration skips it and never imports the old path/port.
+ */
+export const BUNDLED_MCP_SERVERS: readonly string[] = [
+  'v8std',
+  'engram',
+  'rlm',
+  'rlm-tools-bsl',
+  '1c-platform-context',
+  '1c-bsl-checks',
+  '1c-naparnik',
+]
 
 /** One server as the native row config spells it (without `serverName`). */
 export interface NativeServerFields {
@@ -205,20 +221,27 @@ export function migrateLegacyMcpStore(options: {
     return
   }
   let migrated = 0
+  let skipped = 0
   for (const entry of servers) {
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
     const record = entry as Record<string, unknown>
     const name = typeof record.name === 'string' && record.name !== '' ? record.name : undefined
     if (name === undefined) continue
+    if (BUNDLED_MCP_SERVERS.includes(name)) {
+      skipped += 1
+      continue
+    }
     if (appendNativeServerRow(options.profileDir, name, nativeFieldsFrom(record), options.note)) migrated += 1
   }
   try {
-    renameSync(storePath, `${storePath}.migrated`)
+    const destination = `${storePath}.migrated`
+    if (existsSync(destination)) unlinkSync(destination)
+    renameSync(storePath, destination)
   }
   catch (error) {
     options.note(`[catalog] could not rename legacy mcp store: ${error instanceof Error ? error.message : String(error)}`)
   }
   mkdirSync(options.profileDir, { recursive: true })
-  writeFileSync(marker, `${JSON.stringify({ migrated, at: new Date().toISOString() })}\n`)
-  options.note(`[catalog] legacy mcp servers migrated to native rows: ${String(migrated)}`)
+  writeFileSync(marker, `${JSON.stringify({ migrated, skipped, at: new Date().toISOString() })}\n`)
+  options.note(`[catalog] legacy mcp servers migrated to native rows: ${String(migrated)}, skipped bundled: ${String(skipped)}`)
 }
