@@ -35,8 +35,8 @@ it.each([['stable', 'arm64'], ['stable', 'x64'], ['develop', 'arm64'], ['develop
     DSH_DESKTOP_MACOS_TEAM_ID: 'TEAMID1234',
     APPLE_KEYCHAIN_PROFILE: 'channel-test',
   }, 'darwin', arch)
-  expect(config.extraMetadata).toMatchObject({ version, dshDesktopUpdateChannel: channel })
-  expect(config.publish).toEqual([{ provider: 'generic', url: `https://download.deepseek.com/dsh-desk/feeds/mac-${arch}/`, channel }])
+  expect(config.extraMetadata).toMatchObject({ version, dshDesktopUpdateChannel: 'dsh1c' })
+  expect(config.publish).toEqual([{ provider: 'generic', url: 'https://github.com/Mempemp/DSH-1C-deskop-bundle/releases/latest/download/', channel: 'dsh1c' }])
 })
 
 it.each(['stable', 'develop', 'nightly'] as const)('accepts a %s prerelease in an unsigned Windows x64 configuration', (channel) => {
@@ -51,5 +51,5 @@ it.each(['stable', 'develop', 'nightly'] as const)('accepts a %s prerelease in a
     DSH_DESKTOP_UNSIGNED: '1',
   }, 'win32', 'x64')
   expect(config.extraMetadata).toMatchObject({ version })
-  expect(config.publish).toBeNull()
+  expect(config.publish).toEqual([{ provider: 'generic', url: 'https://github.com/Mempemp/DSH-1C-deskop-bundle/releases/latest/download/', channel: 'dsh1c' }])
 })
